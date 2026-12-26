@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+# evaluation logs can contain local paths and benchmark data; never commit them
+logs/
+*.eval
+.env
