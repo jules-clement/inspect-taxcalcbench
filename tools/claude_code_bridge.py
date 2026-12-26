@@ -22,9 +22,10 @@ Neither can be switched off while signed in with a subscription. So:
   environment, so nothing from the calling session reaches it;
 * every log must be scanned for the email address before it leaves this Mac.
 
-Model names: `claude-code/<alias or full model name>`, for example
-`claude-code/haiku`. The model Claude Code reports having used is recorded as
-the output's model.
+Model names: `claude-code/<full model name>`, for example
+`claude-code/claude-haiku-5-5`. Aliases such as `sonnet` work but resolve to whatever
+Claude Code maps them to, which is not always the newest model. The model Claude Code
+reports having used is recorded as the output's model; check it.
 """
 
 from __future__ import annotations
@@ -47,6 +48,9 @@ from inspect_ai.model import (
 from inspect_ai.tool import ToolChoice, ToolInfo
 
 DEFAULT_TIMEOUT_SECONDS = 900
+# A subscription has rolling usage limits, so calls are made a few at a time. Inspect's own
+# connection limit is not enough: with one call per sample it is governed by max_samples.
+MAX_PARALLEL_CALLS = 2
 STOP_REASONS = {
     "end_turn": "stop",
     "stop_sequence": "stop",
@@ -95,10 +99,10 @@ class ClaudeCodeCLI(ModelAPI):
             raise ValueError(f"unsupported model arguments: {sorted(model_args)}")
         self.binary = binary
         self.workdir = tempfile.mkdtemp(prefix="claude-code-bridge-")
+        self._slots: asyncio.Semaphore | None = None
 
     def max_connections(self) -> int:
-        # A subscription has rolling usage limits. Go gently.
-        return 2
+        return MAX_PARALLEL_CALLS
 
     def command(self, config: GenerateConfig) -> list[str]:
         args = [
@@ -140,22 +144,25 @@ class ClaudeCodeCLI(ModelAPI):
                 raise ValueError(f"the Claude Code bridge cannot honour {name}; remove it")
 
         timeout = config.timeout or DEFAULT_TIMEOUT_SECONDS
-        process = await asyncio.create_subprocess_exec(
-            *self.command(config),
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            cwd=self.workdir,
-            env=clean_environment(),
-        )
-        try:
-            stdout, stderr = await asyncio.wait_for(
-                process.communicate(input[0].content.encode("utf-8")), timeout=timeout
+        if self._slots is None:
+            self._slots = asyncio.Semaphore(MAX_PARALLEL_CALLS)
+        async with self._slots:
+            process = await asyncio.create_subprocess_exec(
+                *self.command(config),
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=self.workdir,
+                env=clean_environment(),
             )
-        except TimeoutError as err:
-            process.kill()
-            await process.wait()
-            raise ClaudeCodeError(f"claude -p gave no answer within {timeout} seconds") from err
+            try:
+                stdout, stderr = await asyncio.wait_for(
+                    process.communicate(input[0].content.encode("utf-8")), timeout=timeout
+                )
+            except TimeoutError as err:
+                process.kill()
+                await process.wait()
+                raise ClaudeCodeError(f"claude -p gave no answer within {timeout} seconds") from err
 
         try:
             reply = json.loads(stdout.decode("utf-8"))

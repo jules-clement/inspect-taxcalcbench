@@ -151,3 +151,37 @@ def test_refuses_inputs_it_cannot_pass_faithfully(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="not one Claude Code accepts"):
         ask(binary, GenerateConfig(reasoning_effort="minimal"))
     assert not (tmp_path / "record.json").exists()
+
+
+def test_no_more_than_two_calls_run_at_once(tmp_path: Path) -> None:
+    trace = tmp_path / "trace.txt"
+    script = tmp_path / "claude"
+    script.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys, time\n"
+        "sys.stdin.read()\n"
+        f"open({str(trace)!r}, 'a').write('start\\n')\n"
+        "time.sleep(0.4)\n"
+        f"open({str(trace)!r}, 'a').write('end\\n')\n"
+        f"sys.stdout.write({json.dumps(OK)!r})\n",
+        encoding="utf-8",
+    )
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    api = ClaudeCodeCLI("claude-haiku-5-5", binary=str(script))
+
+    async def six_calls() -> None:
+        await asyncio.gather(
+            *(
+                api.generate([ChatMessageUser(content="p")], [], "none", GenerateConfig())
+                for _ in range(6)
+            )
+        )
+
+    asyncio.run(six_calls())
+    running = peak = 0
+    events = trace.read_text(encoding="utf-8").split()
+    for event in events:
+        running += 1 if event == "start" else -1
+        peak = max(peak, running)
+    assert events.count("start") == 6
+    assert peak == 2
